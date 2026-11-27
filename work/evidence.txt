@@ -1,0 +1,27 @@
+===== docker compose ps 
+NAME      IMAGE               COMMAND                  SERVICE   CREATED             STATUS                       PORTS
+node0     scx61-week1-node0   "/usr/local/bin/entr…"   node0     About an hour ago   Up About an hour (healthy)   0.0.0.0:2222->22/tcp, [::]:2222->22/tcp
+node1     scx61-week1-node1   "/usr/local/bin/entr…"   node1     About an hour ago   Up About an hour (healthy)   22/tcp
+node2     scx61-week1-node2   "/usr/local/bin/entr…"   node2     About an hour ago   Up About an hour (healthy)   22/tcp
+===== ssh node1 
+node1
+===== ssh node2 
+node2
+===== getent 
+172.18.0.3      node1
+172.18.0.4      node2
+===== ps node0 
+   3491  0.1 Ss   timeout 60 mpirun --hostfile /home/student/work/hostfile -n 6 --tag-output python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+   3499 10.7 Sl   mpirun --hostfile /home/student/work/hostfile -n 6 --tag-output python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+   3523 96.2 Rl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+   3524 96.9 Rl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+===== ps node1 
+   3512 96.9 Rl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+   3513 11.2 Sl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+===== ps node2 
+   3519 97.1 Rl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+   3520 97.1 Rl   python3 /home/student/work/fedavg_sampling.py --schedule /home/student/work/sampling_schedule.json
+===== payload 
+168 bytes
+===== ompi_info 
+           MCA btl vader: parameter "btl_vader_eager_limit" (current value: "4096", data source: default, level: 4 tuner/basic, type: size_t)

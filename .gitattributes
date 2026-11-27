@@ -1,0 +1,13 @@
+# SCx61 Week 3 - force LF line endings on every file type that ships, so a
+# Windows checkout cannot turn "#!/usr/bin/env bash" into "#!/usr/bin/env bash\r".
+* text=auto eol=lf
+
+*.sh       text eol=lf
+*.py       text eol=lf
+*.md       text eol=lf
+*.json     text eol=lf
+*.yaml     text eol=lf
+*.yml      text eol=lf
+Dockerfile text eol=lf
+compose*.yaml text eol=lf
+hostfile   text eol=lf
