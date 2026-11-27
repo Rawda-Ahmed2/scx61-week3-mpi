@@ -1,155 +1,160 @@
-# SCx61 Week 3 Lab — "One Call to Rule Them All"
-### Collectives and a federated-averaging simulation
+# SCx61 Week 3: Federated Averaging with MPI Collectives
 
-You replace hand-written `Send`/`Recv` loops with MPI **collectives** and use them to simulate **federated learning**: one server (rank 0, holds no data) and five clients (ranks 1–5, each with private, unequal data) train one model together by exchanging only weights.
+Week 3 lab for SCx61. The job simulates federated learning with MPI: one server and five clients train one model together and exchange only weights. Then a client-sampling change breaks the job, and I debug it from the evidence up.
 
-```
-PREDICT → BUILD → RUN → OBSERVE → BREAK → DEBUG → FIX → VERIFY
-```
+## The setup
 
-Write your prediction **before** each run. Steps 1–5 work on their own. Steps 6–8 use a small second zip (the Break Kit) and can be done at home.
+- 3 Docker Compose containers (node0, node1, node2), 2 MPI ranks each, 6 ranks total.
+- rank 0 = server, it holds no data. ranks 1-5 = clients with 800, 600, 400, 200, 100 rows.
+- model = 21 float64 weights = 168 bytes. 10 rounds. seed 42, so the serial oracle and the MPI run see the same data.
+- Open MPI 4.1.4, mpi4py 3.1.4, NumPy 1.24.2, Python 3.11.2.
 
----
+## Part 1: the three collectives
 
-## 0. Install the Week 3 files (before the session)
+In `fedavg_v2_collectives.py` I filled three TODOs:
 
-You need the Week 2 project folder (the folder that contains `lab/`). **Nothing is rebuilt: Week 3 uses the Week 2 image as it is.**
-
-1. Put `SCx61_Week03_Student_Lab.zip` inside the Week 2 project folder (next to `lab/`).
-2. Unzip it **there** (Windows: right-click → Extract All… into that same folder; allow overwriting `lab/.gitattributes`).
-   ```bash
-   unzip -o SCx61_Week03_Student_Lab.zip
-   ```
-3. Check that the files landed in the right place:
-   ```bash
-   ls lab/work/fl_common.py lab/work/fedavg_v2_collectives.py
-   ```
-   Both names must be printed. If you get "No such file", the zip went into the wrong folder (a `lab/lab/work/` folder means you unzipped one level too deep).
-
-## 1. Start the cluster (no `--build`)
-
-```bash
-cd lab/config
-docker compose up -d
-docker compose ps          # node0, node1, node2: all  Up (healthy)
+```python
+comm.Scatterv([sendbuf, counts, displs, MPI.DOUBLE], shard, root=0)   # 1: give every rank its own rows
+comm.Bcast(w, root=0)                                                 # 2: server's model to every rank
+comm.Reduce(contrib, total, op=MPI.SUM, root=0)                       # 3: sum [n_k * w_k, n_k]
 ```
 
-If Docker says the image does not exist, you have not done Week 2 on this machine — see **Offline path** below.
+Each client packs `[n_k * w_k, n_k]` (22 numbers) so one Reduce produces both sums that the weighted average needs. Sending `w_k` alone would lose the weighting: the 100-row client would count as much as the 800-row client.
 
-**Smoke tests** (copy–paste, from `lab/config`):
-```bash
-docker compose exec -u student node0 bash -lc 'mpirun --hostfile ~/work/hostfile -n 6 hostname'
+What I got:
+
+- shards: rank 0 = 0 rows, then 800, 600, 400, 200, 100 on ranks 1-5.
+- training: round 1 `acc=0.556 loss=1.5403`, round 5 `acc=0.731 loss=0.6709`, round 10 `acc=0.827 loss=0.3834`.
+- `python3 compare_fl.py` vs the serial oracle: **PASS**, max|dw| between `2.220e-16` (round 1) and `8.882e-16` (round 4), tolerance `1e-12`.
+
+In `fedavg_v3_allreduce.py` I filled Allreduce and Gather. That version also prints **PASS** vs the oracle, with max|dw| below `1e-15` in every round.
+
+MPI is not bit-identical to the serial run: Reduce adds the contributions in an order the library chooses, and floating-point addition is not associative. The measured difference is ~1e-16, so we compare with a tolerance instead of `==`.
+
+## Part 2: the incident
+
+The team turned on client sampling (`sampling_schedule.json`) in `fedavg_sampling.py`: which clients take part in each round now comes from a schedule file. Client 3 is not selected from round 5 to round 10.
+
+**Symptom:** rounds 1-4 print normally, then nothing. No error, no rank dies. After 60 seconds the timeout stops the job with `exit=124`.
+
+What I checked, with the real output:
+
+| Check | Command | Real output | What it rules out |
+|---|---|---|---|
+| containers | `docker compose ps` | node0, node1, node2 all `Up About an hour (healthy)` | a dead container. Health only means sshd answers. |
+| network | `docker compose exec -u student node0 ssh node1 hostname` (same for node2) | `node1`, `node2` | broken SSH between nodes |
+| name lookup | `docker compose exec node0 getent hosts node1 node2` | `172.18.0.3 node1`, `172.18.0.4 node2` | broken Docker DNS |
+| processes | `docker compose exec node1 ps -eo pid,pcpu,stat,args \| grep fedavg_sampling` (all 3 nodes) | 6 ranks alive, state `R`, 96.2 / 96.9 / 96.9 / 97.1 % CPU | a crashed or sleeping rank. Open MPI waits by polling, so high CPU means waiting, not progress. |
+| message size | `python3 -c "print((20+1)*8, 'bytes')"` and `ompi_info --param btl vader --level 9 \| grep btl_vader_eager_limit` | `168 bytes`, eager limit `4096` | last week's cause. 168 is 24x below the limit. |
+| last week's cause, rerun | `mpirun ... --mca btl_vader_eager_limit 65536 --mca btl_tcp_eager_limit 65536` | same stall, `exit=124` | even a 65536 limit changes nothing |
+| last line per rank | the tagged log | rank 3 last line `round 4: done`; rank 0 and rank 1 at `round 5: entering Reduce`; ranks 2, 4, 5 at `round 6: entering Bcast` | one rank is missing from the collectives |
+| the code | `grep -n selected fedavg_sampling.py`, then read lines 36-63 | line 40 `my_rounds = [r for r in range(1, fl.ROUNDS + 1) if rank == 0 or rank in schedule[r]]`, loop `for rnd in my_rounds:` | the bug |
+
+## Root cause
+
+Line 40 builds a per-rank list of rounds. Rank 3 is not in `sampling_schedule.json` for rounds 5-10, so it runs 4 iterations and leaves the loop.
+
+`Bcast` and `Reduce` are collectives over `COMM_WORLD`. Every rank has to call them, in the same order. Five ranks calling without the sixth wait forever, and MPI prints nothing. The bug is in round 5; the symptom is a silent stall.
+
+## The fix
+
+Before:
+
+```python
+# the rounds this rank takes part in (rank 0: all of them)
+my_rounds = [r for r in range(1, fl.ROUNDS + 1) if rank == 0 or rank in schedule[r]]
+for rnd in my_rounds:
+    ...
+    if rank == 0:
+        contrib = np.zeros(fl.W_LEN + 1)
 ```
-→ six lines: `node0 node0 node1 node1 node2 node2` (in any order).
-```bash
-docker compose exec -u student node0 touch /home/student/work/test
-docker compose exec node1 ls /home/student/work/test
-docker compose exec -u student node0 rm /home/student/work/test
+
+After:
+
+```python
+for rnd in range(1, fl.ROUNDS + 1):
+    ...
+    if rank == 0 or rank not in selected:
+        contrib = np.zeros(fl.W_LEN + 1)
 ```
-→ the second command prints the file's path.
 
-Apple Silicon, Windows and macOS students: run both tests and tell your TA the result **before** the lab (not yet tested on those machines).
+Every rank now loops over all 10 rounds. A client that is not selected still receives the model with `Bcast`, skips the local training, and sends `[0, 0]` to the `Reduce`. Zeros change neither sum, so the weighted average is still computed only over the clients that really took part, and nobody waits.
 
-### Offline path / fallback
-* **Offline:** use the Week 2 image tarball: `docker load -i scx61_week2_image.tar.gz` (SHA-256 `25d89bd4c2284867994c0b903626f1d93a6df7334c5b2c3ff215a2587588a708`), then `docker compose up -d` (still no `--build`).
-* **Shared-folder permission problems on Windows/macOS:** the Week 2 named-volume + `docker compose cp` fallback applies unchanged (see your Week 2 README).
+## Verification
 
-## 2. Enter the cluster
+`bash verify_fix.sh` runs the fixed program three ways:
 
-All MPI commands run inside `node0`, as `student`. From `lab/config`:
-```bash
-docker compose exec -u student -w /home/student/work node0 bash
-```
-Prompt: `student@node0:~/work$`. Edit the `.py` files on your own machine (`lab/work/`); the three nodes see changes instantly. The commands below are written for inside `node0`; in the slides they appear in the one-line `docker compose exec … bash -lc '…'` form.
+- (a) the enabled schedule: the job finishes all 10 rounds.
+- (b) vs the masked serial oracle: **PASS**.
+- (c) every client in every round, vs the full oracle: **PASS**.
 
-## 3. The files
+It ends with `VERIFY: ALL CHECKS PASSED` and `exit=0`.
 
-| File | What it is |
-|---|---|
-| `fl_common.py` | data generator, model, helper functions (complete — read it, don't edit) |
-| `fedavg_serial.py` | the **serial oracle**: same algorithm, one process, no MPI (complete) |
-| `fedavg_v1_manual.py` | FedAvg with Week 2-style `Send`/`Recv` (complete, for contrast) |
-| `fedavg_v2_collectives.py` | **you fill 3 TODOs:** `Scatterv`, `Bcast`, `Reduce` |
-| `fedavg_v3_allreduce.py` | **you fill 2 TODOs:** `Allreduce`, `Gather` |
-| `compare_fl.py` | compares an MPI run with the oracle round by round → PASS / FAIL |
-| `verify_fix.sh` | used in Step 8 |
-| `SUBMISSION.md` | your answers and evidence — fill as you go |
-| `debugging.md` | how to debug with evidence (read before Step 6) |
+## AI Round 2: three claims, three verdicts
 
-Dataset: synthetic, seed 42. Rank 0 = server (shard size **0**). Clients 1–5 hold 800, 600, 400, 200, 100 rows. The model has 21 weights (20 features + bias) = **168 bytes**.
+The AI answer in the Break Kit makes three claims. None of them is the correct fix.
 
----
+| Claim | Verdict | Proving command | Real output |
+|---|---|---|---|
+| A: the network is broken, restart Docker | REFUTED | `docker compose ps`, `ssh node1 hostname`, `getent hosts node1 node2`, `ps` on each node | containers healthy, names resolve to 172.18.0.3 / 172.18.0.4, 6 ranks alive and spinning |
+| B: same as last week, raise the eager limit | REFUTED | `python3 -c "print((20+1)*8,'bytes')"`, `ompi_info ... eager_limit`, rerun with 65536 | `168 bytes` vs limit `4096`; the 65536 rerun stalls the same way, `exit=124` |
+| C: let the missing client re-send its previous weights | HIDES THE SYMPTOM | run claim C's version, then `compare_fl.py --mpi mpi_claim_c.npz --serial serial_masked.npz` | the job finishes (`exit=0`) but the numbers are wrong: round 5 `max\|dw\| = 4.010e-02`, growing to `3.646e-01` at round 10, `FAIL: first round beyond tolerance = 5` |
 
-## Step 1 — Hand out unequal homework (`Scatterv`)
-**Predict:** how many rows will each rank print? What happens on rank 0?
+Claim C is the interesting one. It makes the deadlock disappear by letting a client that did not train vote with old weights, so the model is averaged over clients that were not in the round. Finishing is not the same as being correct.
 
-Open `fedavg_v2_collectives.py`, fill **TODO 1**, then run only that far (the other TODOs will stop the program with a clear message — that is expected):
-```bash
-mpirun --hostfile hostfile -n 6 --tag-output python3 fedavg_v2_collectives.py
-```
-Expected: `rank 0: shard rows = 0`, then 800, 600, 400, 200, 100 on ranks 1–5. A zero-row shard is legal.
+## Bonus challenges
 
-## Step 2 — One round: three calls
-Fill **TODO 2** (`Bcast`) and **TODO 3** (`Reduce`) and run again. Rank 0 prints one line per round: `round 1: test acc=… loss=…`.
-**Predict first:** why do we send `[n_k·w_k, n_k]` in one buffer instead of just `w_k`?
+### Challenge 1: a second schedule (`sampling_schedule_b.json`, client 3 missing in round 5 only)
 
-## Step 3 — Prove it: the oracle
-**Predict:** will the MPI result equal the serial result *exactly* (`==`)? Then:
-```bash
-python3 fedavg_serial.py
-python3 compare_fl.py
-```
-`compare_fl.py` prints the largest weight difference per round and **PASS** or **FAIL**. MPI adds numbers in an order the library chooses, so we compare with a tolerance (`1e-12`; the real differences measured over repeated runs were below `1e-15`). *TA check-point: show your PASS.*
+My prediction: it does not stop at round 5. It stops at round 10.
 
-## Step 4 — Everyone gets the average: `Allreduce`
-Fill both TODOs in `fedavg_v3_allreduce.py`, run it, then `python3 compare_fl.py --mpi mpi_v3.npz`.
-**Predict:** after `Allreduce`, what does each rank hold? The program ends with a cross-rank check — write down what it printed.
+What happened with the original program: rounds 1-9 print (last line `round 9: selected=[1, 2, 3, 4, 5] test acc=0.815 loss=0.4111`), rank 3 finishes its 9 iterations and exits, rank 0 waits for a 10th Reduce that never comes, `exit=124`.
 
-## Step 5 — Observe a healthy run
-Run `fedavg_v2_collectives.py` with `--tag-output` and keep the output. Then, from a second terminal in `lab/config`:
-```bash
-docker compose ps
-```
-Annotate your own output (in `SUBMISSION.md`): which rank printed `entering Bcast` first? Find rank 4's line for round 7. *TA check-point.*
+Why: collectives are matched by call order, not by round number. Rank 3's 5th call is labelled round 6 on its own screen, but it pairs with rank 0's 5th call, which is round 5. So rank 3 silently joins round 5's average, and every call after that is shifted by one. The error is made in round 5, the symptom appears in round 10.
 
-> **Take-home boundary.** Steps 1–5 are the "Build/Observe" half. Steps 6–8 below use the Break Kit and work at home too.
+With the fixed program on the same schedule:
 
----
+- vs the masked oracle: **PASS**, max|dw| between `2.220e-16` and `8.882e-16`.
+- vs the full oracle: **FAIL** from round 5 (`3.047e-02` at round 5, `2.176e-02`, `1.594e-02`, `1.236e-02`, `1.182e-02`, `1.110e-02` at round 10).
 
-## Step 6 — The incident (BREAK)
-> **Steps 6 and 8 run on your host with a `bash` shell that can also run `docker`** (a WSL2 terminal, Git Bash, macOS/Linux Terminal). Check first: `bash --version && docker ps`. If you only have PowerShell, tell your TA **before** the lab.
+That pair is the point: the result matches the clients that really took part, and differs from the run where everyone takes part.
 
-Unzip the Break Kit **from the Week 2 project folder** and check:
-```bash
-unzip -o SCx61_Week03_BreakKit.zip -d lab/work
-ls lab/work/run_incident.sh lab/work/fedavg_sampling.py
-```
-Then, from `lab/work` on your host, **first keep an untouched copy** (Round 2 needs it), then run:
-```bash
-cp fedavg_sampling.py fedavg_sampling_original.py
-bash run_incident.sh
-```
-It prints a one-line ticket and runs the job with a 60-second limit. **Do not touch anything for the first minute — watch.** In a second terminal collect evidence (see `debugging.md`). Take a **screenshot of the stalled run with `docker compose ps` visible** (mandatory for `SUBMISSION.md`).
+### Challenge 2: a rotating schedule (`sampling_schedule_rot3.json`)
 
-## Step 7 — Debug (evidence first, then AI)
-Follow `debugging.md`, then the AI Round 1 / Round 2 activity in the Break Kit (`ROUND2.md`).
+The schedule rotates through 3 clients per round: `[1,2,3] -> [2,3,4] -> [3,4,5] -> [1,4,5] -> [1,2,5]` and repeats. Every client is absent in many rounds, so with the zero-weight fix every rank calls both collectives in every round.
 
-## Step 8 — Fix and verify
-Make the smallest change to `fedavg_sampling.py`, then:
-```bash
-bash verify_fix.sh
-```
-All three checks must pass. Paste the output into `SUBMISSION.md`.
+The job finishes all 10 rounds with `exit=0`:
 
-**Challenge** (optional): see the end of `SUBMISSION.md`.
+| Round | Selected | acc | loss |
+|---|---|---|---|
+| 1 | 1, 2, 3 | 0.554 | 1.5578 |
+| 2 | 2, 3, 4 | 0.602 | 1.2272 |
+| 3 | 3, 4, 5 | 0.646 | 0.9613 |
+| 4 | 1, 4, 5 | 0.692 | 0.7889 |
+| 5 | 1, 2, 5 | 0.731 | 0.6638 |
+| 6 | 1, 2, 3 | 0.764 | 0.5698 |
+| 7 | 2, 3, 4 | 0.781 | 0.4989 |
+| 8 | 3, 4, 5 | 0.799 | 0.4479 |
+| 9 | 1, 4, 5 | 0.818 | 0.4075 |
+| 10 | 1, 2, 5 | 0.828 | 0.3810 |
 
----
+`compare_fl.py --mpi mpi_rot3.npz --serial serial_masked_rot3.npz`: **PASS**, max|dw| between `2.220e-16` and `4.441e-16`.
 
-## Troubleshooting
-* *"No such file" for `fl_common.py`* → wrong unzip folder (Step 0).
-* *`mpirun` complains about the hostfile or script path* → you are not inside `node0:~/work`.
-* *Left-over processes after Ctrl-C* → `bash cleanup_ranks.sh` (Break Kit) kills them by exact name on all 3 nodes.
-* *`docker compose ps` shows `Up (healthy)` while the job looks stuck* → that is normal; health only says that SSH is up. See `debugging.md`.
+### Challenge 3: the other correct design
 
-## Software versions (unchanged from Week 2)
-Open MPI 4.1.4 · mpi4py 3.1.4 · NumPy 1.24.2 · Python 3.11.2 (Debian bookworm). No performance claims are made anywhere in this lab — the test machine had only 2 CPU cores.
+Use a sub-communicator per round: `Comm_split` a communicator that contains the server and the selected clients only, with the unselected ranks passing `MPI.UNDEFINED`, and run `Bcast` and `Reduce` on that sub-communicator. Then the absent clients take part in no collective at all and nobody waits. But `Comm_split` is itself a collective on the parent communicator, so every rank still has to call it every round, and it adds setup cost per round. That is why the zero-weight fix is simpler and cheaper.
+
+## What I took away
+
+- `Up (healthy)` only says the container's SSH is up. It says nothing about my program.
+- A rank at 97% CPU in MPI is usually waiting, not working. Open MPI polls while it waits.
+- Collectives are matched by call order across the whole communicator. One rank that skips a call is a silent deadlock, with no error message.
+- A job that finishes can still be wrong. The only proof is the comparison with the oracle, masked and full.
+
+## Repo contents
+
+- `README.md`: this summary.
+- `INCIDENT.md`: the full debugging trail, step by step.
+- `AI_LOG.md`: the AI prompts and replies, and the verdicts with the evidence.
+
+The lab code lives in the course folder (`fedavg_v2_collectives.py`, `fedavg_v3_allreduce.py`, `fedavg_sampling.py`); the changed lines are quoted above and in `INCIDENT.md`.
